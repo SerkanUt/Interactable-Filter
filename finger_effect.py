@@ -1,8 +1,12 @@
+from unicodedata import mirrored, name
+
 import cv2
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 import numpy as np
+import time
+
 
 model_path = '/Users/utoglu/VSC/Finger-filter/hand_landmarker.task'
 
@@ -14,6 +18,23 @@ VisionRunningMode = mp.tasks.vision.RunningMode
 def distance(a, b):
     distance = ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
     return distance
+
+
+def fx_invert(img):
+    return 255 - img
+
+
+def fx_thermal(img):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    return cv2.applyColorMap(gray, cv2.COLORMAP_JET)
+
+
+def fx_edges(img):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 60, 150)
+    return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
+
+EFFECTS = [("invert", fx_invert), ("thermal", fx_thermal), ("edges", fx_edges)]
 
 def main():
         cam = cv2.VideoCapture(0)
@@ -31,17 +52,21 @@ def main():
 
         HAND_LABELS = ("Left", "Right")
 
+        PINCH_COOLDOWN = 0.5
         was_pinching = {label: False for label in HAND_LABELS}
 
         corners = None  
 
         dragging_idx = {label: None for label in HAND_LABELS}
+        last_pinch_time = {label: 0.0 for label in HAND_LABELS}
 
-
+        effect_idx = 0
 
         with HandLandmarker.create_from_options(options) as landmarker:
             while True:
                 check, frame = cam.read()
+
+                frame = cv2.flip(frame, 1)
 
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -88,9 +113,11 @@ def main():
                                 was_pinching[label] = False
                                 continue
                             pinch_point, is_pinching = hands_now[label]
-                            pinch_started = is_pinching and not was_pinching[label]
+                            now = time.time()
+                            pinch_started = (is_pinching and not was_pinching[label] and (now - last_pinch_time[label]) > PINCH_COOLDOWN)
                                 
                             if pinch_started and dragging_idx[label] is None:
+                                last_pinch_time[label] = now
                                 claimed_by_other = {i for other_label, i in dragging_idx.items() if i is not None and other_label != label}
 
                                 distances = [distance(pinch_point, corner) if i not in claimed_by_other else float('inf') for i, corner in enumerate(corners)]
@@ -99,6 +126,7 @@ def main():
                                     dragging_idx[label] = nearest_idx
 
                             elif pinch_started and dragging_idx[label] is not None:
+                                last_pinch_time[label] = now
                                 corners[dragging_idx[label]] = [pinch_point[0], pinch_point[1]]
                                 dragging_idx[label] = None
 
@@ -119,23 +147,58 @@ def main():
                 pts = np.array(corners, dtype=np.int32)
                 cv2.fillPoly(mask, [pts], 255)
 
-                inverted = 255 - frame
+                _, effect_fn = EFFECTS[effect_idx]
+                effected = effect_fn(frame)
                 mask_normalized = mask.astype(np.float32) / 255.0
                 mask_3ch = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR).astype(np.float32) / 255.0
 
-                blended = (inverted.astype(np.float32) * mask_3ch + frame.astype(np.float32) * (1 - mask_3ch))
+                blended = (effected.astype(np.float32) * mask_3ch + frame.astype(np.float32) * (1 - mask_3ch))
 
                 frame = blended.astype(np.uint8)
-                        
+
+                #hud
+                name, _ = EFFECTS[effect_idx]
+                cv2.putText(frame, f"Press [1] to change filter: {name}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+                held = [label for label, idx in dragging_idx.items() if idx is not None]
+                if held:
+                    cv2.putText(frame, f"Dragging: {', '.join(held)}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+                cv2.putText(frame, "ESC: quit", (10, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+                y_offset = 50
+                for label in HAND_LABELS:
+                    if label in hands_now:
+                        _, is_pinching = hands_now[label]
+                        status = "PINCHING" if is_pinching else "open"
+                        cv2.putText(frame, f"{label}: {status}", (10, y_offset),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+                        y_offset += 20
                 
+                held_by = {}
+                for label, idx in dragging_idx.items():
+                    if idx is not None:
+                        held_by[idx] = label
+
+                HAND_COLORS = {"Left": (255, 255, 0), "Right": (255, 0, 255)}  # cyan, magenta
+
+                for i, corner in enumerate(corners):
+                    if i in held_by:
+                        color = HAND_COLORS[held_by[i]]
+                        radius = 10
+                    else:
+                        color = (255, 255, 255)
+                        radius = 6
+                    cv2.circle(frame, (int(corner[0]), int(corner[1])), radius, color, -1)
+                    cv2.circle(frame, (int(corner[0]), int(corner[1])), radius, (0, 0, 0), 1)
 
                 cv2.imshow("Finger Effect", frame)
+                
                 
                 key = cv2.waitKey(1)
                 if key == 27:
                     break
-
-
+                elif key == ord('1'):
+                    effect_idx = (effect_idx + 1) % len(EFFECTS)
                 
 
             
