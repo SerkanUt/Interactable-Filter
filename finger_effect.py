@@ -1,345 +1,421 @@
-from unicodedata import mirrored, name
+import os
+import threading
+import time
+from dataclasses import dataclass
 
 import cv2
+import glfw
 import mediapipe as mp
-from mediapipe.tasks import python
-from mediapipe.tasks.python import vision
 import numpy as np
-import time
-from collections import deque
+from mediapipe.tasks.python import vision
 
+from gpu_renderer import GPURenderer, Window
 
-model_path = '/Users/utoglu/VSC/Finger-filter/hand_landmarker.task'
+HERE = os.path.dirname(os.path.abspath(__file__))
+HAND_MODEL = os.path.join(HERE, 'hand_landmarker.task')
+SEG_MODEL = os.path.join(HERE, 'selfie_segmenter.tflite')
 
 BaseOptions = mp.tasks.BaseOptions
-HandLandmarker = mp.tasks.vision.HandLandmarker
-HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
 VisionRunningMode = mp.tasks.vision.RunningMode
 
+FRAME_SIZE = (1280, 720)
+PROC_SIZE = (640, 360)
+
+EFFECTS = ["invert", "thermal", "edges", "sandevistan"]
+FREEZE_OUTSIDE = {"sandevistan"}
+SEGMENT_EFFECTS = {"sandevistan"}
+
+HAND_LABELS = ("Left", "Right")
+HAND_COLORS = {"Left": (255, 255, 0), "Right": (255, 0, 255)}
+PINCH_DIST = 35
+PINCH_COOLDOWN = 0.5
+GRAB_RADIUS = 70
+
+PEACE_EFFECT = "sandevistan"
+PEACE_HOLD = 0.4
+PEACE_GRACE = 0.15
+
+TRAIL_LEN = 14
+SAMPLE_MS = 45
+MOTION_THRESH = 0.004
+MASK_EMA = 0.6
+CLEAN_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+
+
 def distance(a, b):
-    distance = ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
-    return distance
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
 
 
-def fx_invert(img):
-    return 255 - img
+def is_peace_sign(pts):
+    wrist = pts[0]
+
+    def extended(tip, pip):
+        return distance(wrist, pts[tip]) > 1.15 * distance(wrist, pts[pip])
+
+    def curled(tip, pip):
+        return distance(wrist, pts[tip]) < 1.0 * distance(wrist, pts[pip])
+
+    v_spread = distance(pts[8], pts[12]) > 1.2 * distance(pts[5], pts[9])
+    return (extended(8, 6) and extended(12, 10) and curled(16, 14) and curled(20, 18) and v_spread)
 
 
-def fx_thermal(img):
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    return cv2.applyColorMap(gray, cv2.COLORMAP_JET)
-
-
-def fx_edges(img):
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    edges = cv2.Canny(gray, 60, 150)
-    return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
-
-class EchoEffect:
-    """Time-echo: past silhouettes of the person stacked behind the live image as
-    shaded, puffy colour slices over a posterized room, giving a 'slinky' trail."""
-
-    SEG_MODEL = '/Users/utoglu/VSC/Finger-filter/selfie_segmenter.tflite'
-    PROC_W = 640          # all heavy work happens at this width, then upscaled
-    TRAIL_LEN = 14        # max number of echoes
-    SAMPLE_MS = 45        # store an echo at most this often (same spacing at any fps)
-    MOTION_THRESH = 0.004 # fraction of pixels that must change to store a new echo
-    BEVEL_PX = 12         # width of the rounded 3D edge on each slice
-    MASK_EMA = 0.6        # weight of the newest mask (lower = smoother, laggier)
-    # BGR, oldest -> newest: deep violet, royal blue, sky blue, cyan, mint
-    PALETTE = np.array([(160, 40, 90), (220, 80, 40), (240, 150, 70),
-                        (230, 210, 60), (190, 235, 120)], np.float32)
-    TINT = (90, 140, 30)  # teal-green the room background is pulled toward
-    RIM_KERNEL = np.ones((3, 3), np.uint8)
-    CLEAN_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+class PeaceToggle:
 
     def __init__(self):
-        self.segmenter = None
-        self.trail = deque(maxlen=self.TRAIL_LEN)
+        self.since = None
+        self.last_seen = 0.0
+        self.armed = True
+
+    def update(self, seen):
+        now = time.monotonic()
+        if seen:
+            self.last_seen = now
+            if self.since is None:
+                self.since = now
+        elif now - self.last_seen > PEACE_GRACE:
+            self.since = None
+            self.armed = True
+        if self.since is None or not self.armed:
+            return False, 0.0
+        progress = min((now - self.since) / PEACE_HOLD, 1.0)
+        if progress >= 1.0:
+            self.armed = False
+            return True, 1.0
+        return False, progress
+
+
+class FrameGrabber(threading.Thread):
+
+    def __init__(self, cam):
+        super().__init__(daemon=True)
+        self.cam = cam
+        self.cond = threading.Condition()
+        self.frame = None
+        self.seq = 0
+        self.running = True
+
+    def run(self):
+        while self.running:
+            ok, frame = self.cam.read()
+            if not ok:
+                break
+            frame = cv2.flip(frame, 1)
+            with self.cond:
+                self.frame = frame
+                self.seq += 1
+                self.cond.notify_all()
+        self.running = False
+        with self.cond:
+            self.cond.notify_all()
+
+    def wait_newer(self, seq, timeout=0.5):
+        with self.cond:
+            self.cond.wait_for(lambda: self.seq != seq or not self.running, timeout)
+            return self.frame, self.seq
+
+
+@dataclass
+class Bundle:
+    seq: int
+    frame: np.ndarray
+    hands: list
+    conf: np.ndarray | None
+    mask: np.ndarray | None
+    detail: np.ndarray | None
+    track_ms: float
+
+
+class Tracker(threading.Thread):
+
+    def __init__(self, grabber):
+        super().__init__(daemon=True)
+        self.grabber = grabber
+        self.want_segmentation = False
+        self.lock = threading.Lock()
+        self.bundle = None
+        self.running = True
         self.prev_conf = None
+        self.last_ts = -1
+
+    def _timestamp(self):
+        ts = max(int(time.monotonic() * 1000), self.last_ts + 1)
+        self.last_ts = ts
+        return ts
+
+    def run(self):
+        hand_opts = vision.HandLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=HAND_MODEL),
+            running_mode=VisionRunningMode.VIDEO,
+            num_hands=2)
+        seg_opts = vision.ImageSegmenterOptions(
+            base_options=BaseOptions(model_asset_path=SEG_MODEL),
+            running_mode=VisionRunningMode.VIDEO,
+            output_confidence_masks=True,
+            output_category_mask=False)
+        with vision.HandLandmarker.create_from_options(hand_opts) as landmarker, \
+             vision.ImageSegmenter.create_from_options(seg_opts) as segmenter:
+            seq = 0
+            while self.running and self.grabber.running:
+                frame, seq = self.grabber.wait_newer(seq)
+                if frame is None:
+                    continue
+                t0 = time.perf_counter()
+                h, w = frame.shape[:2]
+                small = cv2.resize(frame, PROC_SIZE, interpolation=cv2.INTER_AREA)
+                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB,
+                                  data=cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+                ts = self._timestamp()
+
+                result = landmarker.detect_for_video(mp_img, ts)
+                hands = []
+                for hand, handed in zip(result.hand_landmarks, result.handedness):
+                    label = handed[0].category_name
+                    if label in HAND_LABELS:
+                        pts = [(p.x * w, p.y * h) for p in hand]
+                        hands.append((label, pts[4], pts[8], is_peace_sign(pts)))
+
+                conf_u8 = mask = detail = None
+                if self.want_segmentation:
+                    res = segmenter.segment_for_video(mp_img, ts)
+                    conf = np.squeeze(res.confidence_masks[0].numpy_view()).astype(np.float32)
+                    if self.prev_conf is not None and self.prev_conf.shape == conf.shape:
+                        conf = MASK_EMA * conf + (1 - MASK_EMA) * self.prev_conf
+                    self.prev_conf = conf
+                    conf_u8 = (np.clip(conf, 0, 1) * 255).astype(np.uint8)
+                    mask = (cv2.GaussianBlur(conf, (7, 7), 0) > 0.5).astype(np.uint8) * 255
+                    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, CLEAN_KERNEL)
+                    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, CLEAN_KERNEL)
+                    gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (9, 9), 0)
+                    detail = (np.floor(gray / 256.0 * 3) * 127).astype(np.uint8)
+                else:
+                    self.prev_conf = None
+
+                bundle = Bundle(seq, frame, hands, conf_u8, mask, detail,
+                                (time.perf_counter() - t0) * 1000)
+                with self.lock:
+                    self.bundle = bundle
+
+    def latest(self):
+        with self.lock:
+            return self.bundle
+
+
+class PinchController:
+
+    def __init__(self, w, h):
+        cx, cy = w // 2, h // 2
+        self.corners = [[cx - 70, cy - 70], [cx + 70, cy - 70], [cx + 70, cy + 70], [cx - 70, cy + 70]]
+        self.dragging_idx = {label: None for label in HAND_LABELS}
+        self.was_pinching = {label: False for label in HAND_LABELS}
+        self.last_pinch_time = {label: 0.0 for label in HAND_LABELS}
+        self.hands_now = {}
+
+    def update(self, hands):
+        self.hands_now = {}
+        for label, thumb, index, _peace in hands:
+            pinch_point = ((thumb[0] + index[0]) / 2, (thumb[1] + index[1]) / 2)
+            self.hands_now[label] = (pinch_point, distance(thumb, index) < PINCH_DIST)
+
+        now = time.time()
+        for label in HAND_LABELS:
+            if label not in self.hands_now:
+                self.was_pinching[label] = False
+                continue
+            pinch_point, is_pinching = self.hands_now[label]
+            pinch_started = (is_pinching and not self.was_pinching[label]
+                             and (now - self.last_pinch_time[label]) > PINCH_COOLDOWN)
+
+            if pinch_started and self.dragging_idx[label] is None:
+                self.last_pinch_time[label] = now
+                claimed = {i for other, i in self.dragging_idx.items() if i is not None and other != label}
+                dists = [distance(pinch_point, c) if i not in claimed else float('inf')
+                         for i, c in enumerate(self.corners)]
+                nearest = dists.index(min(dists))
+                if dists[nearest] < GRAB_RADIUS:
+                    self.dragging_idx[label] = nearest
+            elif pinch_started and self.dragging_idx[label] is not None:
+                self.last_pinch_time[label] = now
+                self.corners[self.dragging_idx[label]] = list(pinch_point)
+                self.dragging_idx[label] = None
+
+            self.was_pinching[label] = is_pinching
+
+        for label, idx in self.dragging_idx.items():
+            if idx is not None and label in self.hands_now:
+                self.corners[idx] = list(self.hands_now[label][0])
+
+
+class EchoSampler:
+
+    def __init__(self):
         self.last_mask = None
         self.last_sample = 0.0
-        self.last_ts = -1
-        self.tint_img = None
 
-    def _segment(self, small):
-        """Person confidence (float32 0..1) at processing res, smoothed over time."""
-        if self.segmenter is None:
-            opts = vision.ImageSegmenterOptions(
-                base_options=BaseOptions(model_asset_path=self.SEG_MODEL),
-                running_mode=VisionRunningMode.VIDEO,
-                output_confidence_masks=True,
-                output_category_mask=False)
-            self.segmenter = vision.ImageSegmenter.create_from_options(opts)
-        ts = max(int(time.monotonic() * 1000), self.last_ts + 1)  # must strictly increase
-        self.last_ts = ts
-        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-        res = self.segmenter.segment_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts)
-        conf = np.squeeze(res.confidence_masks[0].numpy_view()).astype(np.float32)
-        if self.prev_conf is not None and self.prev_conf.shape == conf.shape:
-            conf = self.MASK_EMA * conf + (1 - self.MASK_EMA) * self.prev_conf
-        self.prev_conf = conf
-        return conf
+    def reset(self):
+        self.last_mask = None
 
-    def _make_echo(self, mask, small):
-        """Precompute once per echo: coverage + rounded 'puffy' shading."""
-        dist = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
-        bevel = np.minimum(dist, self.BEVEL_PX) / self.BEVEL_PX
-        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (9, 9), 0)
-        poster = np.floor(gray / 256.0 * 3) / 2.0  # 0, 0.5, 1 for a bit of detail
-        shade = (0.35 + 0.55 * bevel + 0.1 * poster).astype(np.float32)
-        return mask, shade
-
-    def _palette_lut(self, n):
-        """Row 0 unused (background); rows 1..n = colours oldest -> newest."""
-        t = np.linspace(0, 1, n) if n > 1 else np.ones(1)
-        pos = t * (len(self.PALETTE) - 1)
-        i = np.minimum(pos.astype(int), len(self.PALETTE) - 2)
-        f = (pos - i)[:, None]
-        lut = np.zeros((n + 1, 3), np.float32)
-        lut[1:] = self.PALETTE[i] * (1 - f) + self.PALETTE[i + 1] * f
-        return lut
-
-    def _posterize(self, small):
-        blur = cv2.medianBlur(small, 5)
-        q = (blur // 64) * 64 + 32
-        if self.tint_img is None or self.tint_img.shape != small.shape:
-            self.tint_img = np.full_like(small, self.TINT)
-        return cv2.addWeighted(q, 0.6, self.tint_img, 0.4, 0)
-
-    def __call__(self, img):
-        H, W = img.shape[:2]
-        pw = self.PROC_W
-        ph = int(round(H * pw / W))
-        small = cv2.resize(img, (pw, ph), interpolation=cv2.INTER_AREA)
-
-        conf = self._segment(small)
-        # smooth contour + remove speckles and small holes
-        mask = (cv2.GaussianBlur(conf, (7, 7), 0) > 0.5).astype(np.uint8) * 255
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.CLEAN_KERNEL)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.CLEAN_KERNEL)
-
+    def update(self, bundle, renderer):
+        if bundle.mask is None:
+            return
         now = time.monotonic() * 1000
-        if now - self.last_sample >= self.SAMPLE_MS:
-            self.last_sample = now
-            moved = (self.last_mask is None or
-                     np.count_nonzero(mask != self.last_mask) / mask.size > self.MOTION_THRESH)
-            if moved:
-                self.trail.append(self._make_echo(mask, small))
-                self.last_mask = mask
-            elif self.trail:
-                self.trail.popleft()  # standing still: trail shrinks back
-
-        out = self._posterize(small)
-        n = len(self.trail)
-        if n:
-            # (np.where / cv2.copyTo here: numpy boolean indexing is ~20x slower)
-            idx = np.zeros((ph, pw), np.uint8)       # newest echo covering each pixel
-            shade = np.ones((ph, pw), np.float32)
-            for k, (m, sh) in enumerate(self.trail):
-                idx = np.where(m > 0, np.uint8(k + 1), idx)
-                cv2.copyTo(sh, m, shade)
-            colored = self._palette_lut(n)[idx] * shade[..., None]
-            out = np.where((idx > 0)[..., None], colored, out).astype(np.float32)
-            # soft dark rim where layers meet, so slices read as separate
-            rim = (cv2.morphologyEx(idx, cv2.MORPH_GRADIENT, self.RIM_KERNEL) > 0).astype(np.float32)
-            rim = cv2.GaussianBlur(rim, (5, 5), 0)
-            out = np.clip(out * (1 - 0.75 * rim[..., None]), 0, 255).astype(np.uint8)
-
-        up = cv2.resize(out, (W, H), interpolation=cv2.INTER_LINEAR)
-        # live person on top with a soft, feathered edge
-        alpha = cv2.resize(conf, (W, H), interpolation=cv2.INTER_LINEAR)
-        alpha = np.clip((alpha - 0.3) / 0.4, 0, 1)
-        return cv2.blendLinear(img, up, alpha, 1 - alpha)
+        if now - self.last_sample < SAMPLE_MS:
+            return
+        self.last_sample = now
+        moved = (self.last_mask is None or
+                 np.count_nonzero(bundle.mask != self.last_mask) / bundle.mask.size > MOTION_THRESH)
+        if moved:
+            renderer.push_echo(np.dstack([bundle.mask, bundle.detail]))
+            self.last_mask = bundle.mask
+        else:
+            renderer.pop_oldest_echo()
 
 
-EFFECTS = [("invert", fx_invert), ("thermal", fx_thermal), ("edges", fx_edges), ("echo", EchoEffect())]
-FREEZE_OUTSIDE = {"echo"}  # effects whose outside-the-polygon area shows a frozen frame
+def draw_hud(w, h, effect_name, pinch, render_fps, track_fps, track_ms, peace_progress):
+    hud = np.zeros((h, w, 4), np.uint8)
+
+    def text(s, org, scale, color, thick):
+        cv2.putText(hud, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0, 255), thick + 2, cv2.LINE_AA)
+        cv2.putText(hud, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (*color, 255), thick, cv2.LINE_AA)
+
+    text(f"Press [1] to change filter: {effect_name}", (10, 25), 0.6, (255, 255, 255), 2)
+    text(f"Peace sign: {PEACE_EFFECT} on/off", (10, h - 40), 0.5, (200, 200, 200), 1)
+    if peace_progress > 0:
+        x0, y0, bw = w // 2 - 100, h - 60, 200
+        state = "deactivating" if effect_name == PEACE_EFFECT else "activating"
+        label = f"Sandevistan {state}..."
+        (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        text(label, (w // 2 - tw // 2, y0 - 10), 0.6, (190, 235, 120), 2)
+        cv2.rectangle(hud, (x0, y0), (x0 + bw, y0 + 10), (0, 0, 0, 200), -1)
+        cv2.rectangle(hud, (x0, y0), (x0 + int(bw * peace_progress), y0 + 10), (190, 235, 120, 255), -1)
+    held = [label for label, idx in pinch.dragging_idx.items() if idx is not None]
+    y = 50
+    if held:
+        text(f"Dragging: {', '.join(held)}", (10, y), 0.6, (0, 255, 255), 2)
+        y += 25
+    for label in HAND_LABELS:
+        if label in pinch.hands_now:
+            status = "PINCHING" if pinch.hands_now[label][1] else "open"
+            text(f"{label}: {status}", (10, y), 0.5, (255, 255, 255), 1)
+            y += 20
+    text(f"{render_fps:4.1f} fps  track {track_fps:4.1f} fps / {track_ms:4.1f} ms",
+         (w - 330, 25), 0.5, (255, 255, 255), 1)
+    text("ESC: quit", (10, h - 15), 0.5, (200, 200, 200), 1)
+
+    held_by = {idx: label for label, idx in pinch.dragging_idx.items() if idx is not None}
+    for i, (x, y) in enumerate(pinch.corners):
+        color, radius = ((*HAND_COLORS[held_by[i]], 255), 10) if i in held_by else ((255, 255, 255, 255), 6)
+        cv2.circle(hud, (int(x), int(y)), radius, color, -1, cv2.LINE_AA)
+        cv2.circle(hud, (int(x), int(y)), radius, (0, 0, 0, 255), 1, cv2.LINE_AA)
+    return hud
+
 
 def main():
-        cam = cv2.VideoCapture(0)
+    cam = cv2.VideoCapture(0)
+    if not cam.isOpened():
+        print("Error: Could not open video capture.")
+        return
+    cam.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_SIZE[0])
+    cam.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_SIZE[1])
+    cam.set(cv2.CAP_PROP_FPS, 30)
+    ok, first = cam.read()
+    if not ok:
+        print("Error: Could not read from camera.")
+        return
+    h, w = first.shape[:2]
 
-        if not cam.isOpened():
-            print("Error: Could not open video capture.")
-            return
+    window = Window(w, h, "Finger Effect")
+    renderer = GPURenderer(window.ctx, size=(w, h), proc_size=PROC_SIZE, trail_len=TRAIL_LEN)
 
-        # 720p runs at 30 fps; the default 1080p is capped at 15 fps on this camera
-        cam.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        cam.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-        cam.set(cv2.CAP_PROP_FPS, 30)
-        
-        options = HandLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=model_path),
-        running_mode=VisionRunningMode.VIDEO,
-        num_hands=2,)
+    grabber = FrameGrabber(cam)
+    tracker = Tracker(grabber)
+    grabber.start()
+    tracker.start()
 
-        last_ts = -1
-        fps = 0.0
-        prev_time = time.perf_counter()
+    pinch = PinchController(w, h)
+    echo = EchoSampler()
+    peace = PeaceToggle()
+    peace_progress = 0.0
+    effect_idx = 0
+    prev_effect_idx = 0
+    need_frozen = False
+    last_seq = -1
+    render_fps = track_fps = 0.0
+    prev_render = prev_track = time.perf_counter()
+    track_ms = 0.0
 
-        HAND_LABELS = ("Left", "Right")
+    def switch_to(idx):
+        nonlocal effect_idx, need_frozen
+        effect_idx = idx
+        current = tracker.latest()
+        if EFFECTS[idx] in FREEZE_OUTSIDE:
+            if current is not None:
+                renderer.set_frozen(current.frame)
+            else:
+                need_frozen = True
+        renderer.upload_conf(np.zeros(PROC_SIZE[::-1], np.uint8))
+        renderer.clear_trail()
+        echo.reset()
 
-        PINCH_COOLDOWN = 0.5
-        was_pinching = {label: False for label in HAND_LABELS}
+    def toggle_peace_effect():
+        nonlocal prev_effect_idx
+        target = EFFECTS.index(PEACE_EFFECT)
+        if effect_idx == target:
+            switch_to(prev_effect_idx if prev_effect_idx != target else 0)
+        else:
+            prev_effect_idx = effect_idx
+            switch_to(target)
 
-        corners = None  
+    try:
+        while not window.should_close() and grabber.running:
+            for key in window.poll_keys():
+                if key == glfw.KEY_ESCAPE:
+                    glfw.set_window_should_close(window.handle, True)
+                elif key == glfw.KEY_1:
+                    switch_to((effect_idx + 1) % len(EFFECTS))
 
-        dragging_idx = {label: None for label in HAND_LABELS}
-        last_pinch_time = {label: 0.0 for label in HAND_LABELS}
+            effect_name = EFFECTS[effect_idx]
+            tracker.want_segmentation = effect_name in SEGMENT_EFFECTS
 
-        effect_idx = 0
-        frozen_frame = None
+            bundle = tracker.latest()
+            if bundle is not None and bundle.seq != last_seq:
+                last_seq = bundle.seq
+                now = time.perf_counter()
+                track_fps = 0.9 * track_fps + 0.1 / max(now - prev_track, 1e-6)
+                prev_track = now
+                track_ms = 0.9 * track_ms + 0.1 * bundle.track_ms
 
-        with HandLandmarker.create_from_options(options) as landmarker:
-            while True:
-                check, frame = cam.read()
-                if not check:
-                    break
+                renderer.upload_frame(bundle.frame)
+                if bundle.conf is not None:
+                    renderer.upload_conf(bundle.conf)
+                if need_frozen:
+                    renderer.set_frozen(bundle.frame)
+                    need_frozen = False
+                pinch.update(bundle.hands)
+                fired, peace_progress = peace.update(any(hand[3] for hand in bundle.hands))
+                if fired:
+                    toggle_peace_effect()
+                    effect_name = EFFECTS[effect_idx]
+                    tracker.want_segmentation = effect_name in SEGMENT_EFFECTS
+                if effect_name == "sandevistan":
+                    echo.update(bundle, renderer)
+                renderer.upload_hud(draw_hud(w, h, effect_name, pinch, render_fps, track_fps,
+                                             track_ms, peace_progress))
 
-                frame = cv2.flip(frame, 1)
+            renderer.render(pinch.corners, effect_name, effect_name in FREEZE_OUTSIDE,
+                            window.ctx.screen, window.viewport())
+            window.swap()
 
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-
-                timestamp_ms = max(int(time.monotonic() * 1000), last_ts + 1)
-                last_ts = timestamp_ms
-
-                result = landmarker.detect_for_video(mp_image, timestamp_ms)
-
-
-                h, w = frame.shape[:2]
-                if corners is None:
-
-                    a = int(w//2 - 70), int(h//2 - 70)
-                    b = int(w//2 + 70), int(h//2 - 70)
-                    c = int(w//2 + 70), int(h//2 + 70)
-                    d = int(w//2 - 70), int(h//2 + 70)
-
-                    corners = [a, b, c, d]
-
-                hands_now = {}
-
-                if result.hand_landmarks:
-                    for hand,handedness in zip(result.hand_landmarks, result.handedness):
-                        label = handedness[0].category_name
-                        if label not in HAND_LABELS:
-                            continue
-
-                        h,w = frame.shape[:2]
-                        thumb_tip = (int(hand[4].x * w), int(hand[4].y * h))
-                        index_tip = (int(hand[8].x * w), int(hand[8].y * h))
-                        pinch_point = ((thumb_tip[0] + index_tip[0]) // 2,
-                        (thumb_tip[1] + index_tip[1]) // 2)
-
-
-                        is_pinching = distance(thumb_tip, index_tip) < 35
-                        hands_now[label] = (pinch_point, is_pinching)
-                        
-
-                        GRAB_RADIUS = 70
-
-                        for label in HAND_LABELS:
-                            if label not in hands_now:
-                                was_pinching[label] = False
-                                continue
-                            pinch_point, is_pinching = hands_now[label]
-                            now = time.time()
-                            pinch_started = (is_pinching and not was_pinching[label] and (now - last_pinch_time[label]) > PINCH_COOLDOWN)
-                                
-                            if pinch_started and dragging_idx[label] is None:
-                                last_pinch_time[label] = now
-                                claimed_by_other = {i for other_label, i in dragging_idx.items() if i is not None and other_label != label}
-
-                                distances = [distance(pinch_point, corner) if i not in claimed_by_other else float('inf') for i, corner in enumerate(corners)]
-                                nearest_idx = distances.index(min(distances))
-                                if distances[nearest_idx] < GRAB_RADIUS:
-                                    dragging_idx[label] = nearest_idx
-
-                            elif pinch_started and dragging_idx[label] is not None:
-                                last_pinch_time[label] = now
-                                corners[dragging_idx[label]] = [pinch_point[0], pinch_point[1]]
-                                dragging_idx[label] = None
-
-
-                            was_pinching[label] = is_pinching
-
-                        for label, idx in dragging_idx.items():
-                            if idx is not None and label in hands_now:
-                                pinch_point, _ = hands_now[label]
-                                corners[idx] = [pinch_point[0], pinch_point[1]]
-
-                        pinch_ended = not is_pinching and was_pinching
-
-                        
-        
-
-                mask = np.zeros((h, w), dtype=np.uint8)
-                pts = np.array(corners, dtype=np.int32)
-                cv2.fillPoly(mask, [pts], 255)
-
-                effect_name, effect_fn = EFFECTS[effect_idx]
-                effected = effect_fn(frame)
-                if effect_name in FREEZE_OUTSIDE:
-                    # outside the polygon: keep showing the frame from the moment we switched
-                    if frozen_frame is None or frozen_frame.shape != frame.shape:
-                        frozen_frame = frame.copy()
-                    frame = frozen_frame.copy()
-                np.copyto(frame, effected, where=(mask > 0)[..., None])
-
-                #hud
-                name, _ = EFFECTS[effect_idx]
-                cv2.putText(frame, f"Press [1] to change filter: {name}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-
-                held = [label for label, idx in dragging_idx.items() if idx is not None]
-                if held:
-                    cv2.putText(frame, f"Dragging: {', '.join(held)}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-                now_t = time.perf_counter()
-                fps = 0.9 * fps + 0.1 / max(now_t - prev_time, 1e-6)
-                prev_time = now_t
-                cv2.putText(frame, f"{fps:4.1f} fps", (w - 110, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-                cv2.putText(frame, "ESC: quit", (10, h - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
-
-                y_offset = 50
-                for label in HAND_LABELS:
-                    if label in hands_now:
-                        _, is_pinching = hands_now[label]
-                        status = "PINCHING" if is_pinching else "open"
-                        cv2.putText(frame, f"{label}: {status}", (10, y_offset),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-                        y_offset += 20
-                
-                held_by = {}
-                for label, idx in dragging_idx.items():
-                    if idx is not None:
-                        held_by[idx] = label
-
-                HAND_COLORS = {"Left": (255, 255, 0), "Right": (255, 0, 255)}  # cyan, magenta
-
-                for i, corner in enumerate(corners):
-                    if i in held_by:
-                        color = HAND_COLORS[held_by[i]]
-                        radius = 10
-                    else:
-                        color = (255, 255, 255)
-                        radius = 6
-                    cv2.circle(frame, (int(corner[0]), int(corner[1])), radius, color, -1)
-                    cv2.circle(frame, (int(corner[0]), int(corner[1])), radius, (0, 0, 0), 1)
-
-                cv2.imshow("Finger Effect", frame)
-                
-                
-                key = cv2.waitKey(1)
-                if key == 27:
-                    break
-                elif key == ord('1'):
-                    effect_idx = (effect_idx + 1) % len(EFFECTS)
-                    frozen_frame = None  # re-capture on the next frozen effect
-                
-
-            
-
+            now = time.perf_counter()
+            render_fps = 0.9 * render_fps + 0.1 / max(now - prev_render, 1e-6)
+            prev_render = now
+    finally:
+        tracker.running = False
+        grabber.running = False
+        tracker.join(timeout=2)
+        grabber.join(timeout=2)
         cam.release()
-        cv2.destroyAllWindows()
+        window.close()
+
 
 if __name__ == "__main__":
     main()

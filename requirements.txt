@@ -1,0 +1,5 @@
+mediapipe>=0.10.35
+opencv-python>=4.10
+numpy>=2.0
+moderngl>=5.13
+glfw>=2.11
